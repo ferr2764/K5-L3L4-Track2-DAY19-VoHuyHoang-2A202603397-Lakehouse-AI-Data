@@ -138,31 +138,50 @@ def run_direct_vs_catalog_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
 # MILESTONE 3 (Core · 20m — Primary Grading Proof): Delete-But-Still-There
 # =============================================================================
 def run_delete_but_still_there_drill(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """TODO 4: Prove that logical DELETE only hides a recalled chunk from the latest snapshot
-    while keeping it readable in prior snapshots and physically on disk until BOTH
-    `expire_snapshots(keep_last=1)` AND `remove_orphan_files()` run.
+    base_dir = Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp())
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
 
-    Steps:
-        1. Create table 'logix.policy_chunks', append `logix_corpus_v1.json`.
-        2. Append `logix_recalled_chunk.json` (`CHUNK-RECALL-01`) in its own commit -> `(snap_before_delete, recall_file)`.
-        3. Call `table.logical_delete(['CHUNK-RECALL-01'])` -> `snap_after_delete`.
-        4. Verify:
-           - `present_in_latest` is False
-           - `present_in_prior_snapshot` is True (via Time Travel on `snap_before_delete`)
-           - `physical_file_exists_after_delete` is True (`recall_file.exists()`)
-        5. Call `table.expire_snapshots(keep_last=1)` -> check reading `snap_before_delete` raises KeyError
-           (`prior_snapshot_readable_after_expire == False`), and verify `recall_file.exists()` is STILL True!
-        6. Call `table.remove_orphan_files()` -> verify `physical_file_exists_after_orphan_cleanup == False`.
-    """
-    _ = warehouse_dir
+    v1_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    for row in v1_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])
+    table.append_rows(v1_rows)
+
+    recalled_rows = json.loads((RAW_DATA_DIR / "logix_recalled_chunk.json").read_text(encoding="utf-8"))
+    for row in recalled_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])
+    snap_before_delete, recall_file = table.append_rows(recalled_rows)
+
+    table.logical_delete(["CHUNK-RECALL-01"])
+
+    latest_ids = {r["chunk_id"] for r in table.read_rows()}
+    prior_ids = {r["chunk_id"] for r in table.read_rows(snapshot_id=snap_before_delete)}
+
+    present_in_latest = "CHUNK-RECALL-01" in latest_ids                  # False
+    present_in_prior_snapshot = "CHUNK-RECALL-01" in prior_ids           # True
+    physical_file_exists_after_delete = recall_file.exists()             # True
+
+    table.expire_snapshots(keep_last=1)
+
+    prior_snapshot_readable_after_expire = True
+    try:
+        table.read_rows(snapshot_id=snap_before_delete)
+    except KeyError:
+        prior_snapshot_readable_after_expire = False
+
+    physical_file_exists_after_expire_before_orphan = recall_file.exists()  # Vẫn True
+
+    removed_orphans = table.remove_orphan_files()
+    physical_file_exists_after_orphan_cleanup = recall_file.exists()        # Lúc này mới là False
+
     return {
-        "present_in_latest": True,
-        "present_in_prior_snapshot": False,
-        "physical_file_exists_after_delete": False,
-        "prior_snapshot_readable_after_expire": True,
-        "physical_file_exists_after_expire_before_orphan": False,
-        "physical_file_exists_after_orphan_cleanup": True,
-        "removed_orphan_files": [],
+        "present_in_latest": present_in_latest,
+        "present_in_prior_snapshot": present_in_prior_snapshot,
+        "physical_file_exists_after_delete": physical_file_exists_after_delete,
+        "prior_snapshot_readable_after_expire": prior_snapshot_readable_after_expire,
+        "physical_file_exists_after_expire_before_orphan": physical_file_exists_after_expire_before_orphan,
+        "physical_file_exists_after_orphan_cleanup": physical_file_exists_after_orphan_cleanup,
+        "removed_orphan_files": [str(p) for p in removed_orphans],
     }
 
 
