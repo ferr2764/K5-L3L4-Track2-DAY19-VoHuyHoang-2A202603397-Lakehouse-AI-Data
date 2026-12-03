@@ -41,47 +41,52 @@ def build_run_manifest(
     prompt_version: str = "ops-assistant-v2.3",
     index_version: str = "cosine-mrl64-v1",
 ) -> Dict[str, Any]:
-    """TODO 1: Construct the reproducibility contract JSON object pinning
-    snapshot_id alongside model_id, dimension, prompt_version, and index_version.
-    """
-    _ = (run_id, table_name, snapshot_id, model_id, dimension, prompt_version, index_version)
-    return {}
+    return { "run_id": run_id,
+             "table_name": table_name,
+             "snapshot_id": int(snapshot_id),
+             "model_id": model_id,
+             "dimension": int(dimension),
+             "prompt_version": prompt_version,
+             "index_version": index_version }
 
 
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """TODO 2: Reconstruct the exact historical index input of an older agent answer
-    using `run_manifest.json` after the policy corpus has been updated to v2.
+    base_dir = Path(warehouse_dir) if warehouse_dir is not None else Path(tempfile.mkdtemp())
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
 
-    Steps:
-        1. Create LocalIcebergCatalog(base_dir) and table 'logix.policy_chunks'.
-        2. Load `raw-data/logix_corpus_v1.json` (attach chunk_hash to each chunk) and append -> snap_v1.
-        3. Build & write `run_manifest.json` inside `base_dir` pinning `snap_v1`.
-        4. Load `raw-data/logix_corpus_v2_update.json` (POL-COD-01 updated 1.5% -> 2.0%),
-           commit via `table.replace_rows_by_key(...)` -> snap_v2.
-        5. Reload `run_manifest.json` from disk and Time-Travel read `table.read_rows(snapshot_id=manifest['snapshot_id'])`.
-        6. Also read latest rows `table.read_rows()` and confirm `table.current_snapshot_id == snap_v2`
-           (proving Time Travel read does NOT rollback the table!).
+    v1_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v1.json").read_text(encoding="utf-8"))
+    for r in v1_rows:
+        r["chunk_hash"] = compute_chunk_hash(r["text"])
+    snap_v1, _ = table.append_rows(v1_rows)
 
-    Expected return keys:
-        - manifest_path: str
-        - snap_v1: int
-        - snap_v2: int
-        - current_snapshot_after_time_travel: int
-        - historical_cod_text: str   (text of CHUNK-COD-01A at snap_v1 — must contain '1.5%')
-        - latest_cod_text: str       (text of CHUNK-COD-01A at snap_v2 — must contain '2.0%')
-        - historical_chunk_hashes: List[str]
-        - read_did_not_rollback: bool
-    """
-    _ = warehouse_dir
+    manifest = build_run_manifest("run-20261202-1610-001", "logix.policy_chunks", snap_v1)
+    manifest_path = base_dir / "run_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    v2_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v2_update.json").read_text(encoding="utf-8"))
+    for row in v2_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])
+    snap_v2 = table.replace_rows_by_key(v2_rows, key_field="chunk_id")
+
+    v2_rows = json.loads((RAW_DATA_DIR / "logix_corpus_v2_update.json").read_text(encoding="utf-8"))
+    for row in v2_rows:
+        row["chunk_hash"] = compute_chunk_hash(row["text"])
+    snap_v2 = table.replace_rows_by_key(v2_rows, key_field="chunk_id")
+
+    loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=loaded_manifest["snapshot_id"])
+    latest_rows = table.read_rows()
+
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": table.current_snapshot_id,
+        "historical_cod_text": next((r["text"] for r in historical_rows if r["chunk_id"] == "CHUNK-COD-01A"), ""),
+        "latest_cod_text": next((r["text"] for r in latest_rows if r["chunk_id"] == "CHUNK-COD-01A"), ""),
+        "historical_chunk_hashes": [r["chunk_hash"] for r in historical_rows],
+        "read_did_not_rollback": table.current_snapshot_id == snap_v2,
     }
 
 
